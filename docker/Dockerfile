@@ -145,6 +145,30 @@ RUN if [ -n "${AGENT_SERVER_SDK_GIT_REF}" ]; then \
         "filelock>=4.2.9"; \
     fi
 
+# ── AoC-solver toolchain: git, gh, JDK, sbt ─────────────────────────────────
+# Extends the shared instance (rather than a separate tools image — see
+# oh-aoc-solver-scala's CLAUDE.md for why) so the default TerminalTool can
+# build/test/commit Scala solutions and push via `gh auth git-credential`.
+# JAVA_HOME lands at the fixed /opt/java path regardless of arch (amd64/arm64
+# native builds use different Debian multiarch javac paths) — mirrors the
+# JAVA_HOME=/opt/java convention used by pcc-aoc-solver-scala's runtime image.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git gnupg openjdk-21-jdk-headless && \
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+    chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list && \
+    curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x2EE0EA64E40A89B84B2DF73499E82A75642AC823" \
+      | gpg --dearmor -o /usr/share/keyrings/sbt-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/sbt-archive-keyring.gpg] https://repo.scala-sbt.org/scalasbt/debian all main" \
+      > /etc/apt/sources.list.d/sbt.list && \
+    apt-get update && apt-get install -y --no-install-recommends gh sbt && \
+    ln -s "$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")" /opt/java && \
+    rm -rf /var/lib/apt/lists/*
+ENV JAVA_HOME=/opt/java
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+
 # Drop resolver caches inherited from the base image: scanners inspect cached
 # wheels and unpacked distributions even when Python no longer uses them. The
 # installers above use --no-cache, so this only hides the base image's caches
