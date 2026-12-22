@@ -12,10 +12,13 @@ const dockerfile = readFileSync(
   path.join(repoRoot, "docker/Dockerfile"),
   "utf-8",
 );
-const entrypoint = readFileSync(
-  path.join(repoRoot, "docker/entrypoint.sh"),
-  "utf-8",
-);
+// Both final images copy scripts/ one file at a time from their own
+// entrypoint, so the script graph below is the union of what each entrypoint
+// invokes with `node /opt/agent-canvas/*.mjs`.
+const entrypoint = [
+  readFileSync(path.join(repoRoot, "docker/entrypoint-backend.sh"), "utf-8"),
+  readFileSync(path.join(repoRoot, "docker/entrypoint-frontend.sh"), "utf-8"),
+].join("\n");
 
 // The agent-server reads this package from disk, so no import points at it and
 // a missing copy only shows up as an agent with no public skills.

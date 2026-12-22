@@ -11,7 +11,7 @@ const repoRoot = path.resolve(
   "../..",
 );
 const entrypoint = readFileSync(
-  path.join(repoRoot, "docker/entrypoint.sh"),
+  path.join(repoRoot, "docker/entrypoint-backend.sh"),
   "utf-8",
 );
 

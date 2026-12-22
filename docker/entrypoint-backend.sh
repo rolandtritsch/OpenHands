@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════════════════════
-# agent-canvas all-in-one entrypoint
+# agent-canvas backend entrypoint
 #
-# Starts three services (plus an optional fourth):
+# Starts two services plus a trimmed ingress proxy:
 #   1. Agent Server   on port $AGENT_SERVER_PORT  (default 18000)
 #   2. Automation     on port $AUTOMATION_PORT     (default 18001)
-#   3. Static server  on port $PORT               (default 8000)
-#      Routes /api/automation/* → automation, /api/* → agent-server,
-#      and serves the frontend static build for everything else.
-#   4. (Optional) Public-mode static server on $PUBLIC_MODE_PORT
-#      Same frontend, but with --auth-required (no baked session key).
-#      Used by auth-mode E2E tests. Only started when PUBLIC_MODE_PORT is set.
+#   3. Backend proxy  on port $PORT               (default 8000)
+#      Routes /api/automation/* → automation and everything else (including
+#      the editor, under VSCODE_BASE_PATH) → agent-server. No static files, no
+#      SPA fallback — there is no local frontend in this image. A separately
+#      deployed frontend (frontend-final) is registered against this
+#      container's published origin through Settings → Add a backend; see
+#      docs/SELF_HOSTING.md.
+#
+# Cross-origin access: a frontend served from a different origin needs this
+# container's CORS allowlists widened to that origin via OH_ALLOW_CORS_ORIGINS
+# (agent-server) and AUTOMATION_CORS_ORIGINS (automation) — both are plain
+# passthrough env vars this entrypoint never sets or overrides, so an operator
+# (or the Pulumi/infra layer provisioning this container) must set them.
 #
 # Environment variables:
 #   PORT                 – Unified entry point port (default: 8000)
 #   AGENT_SERVER_PORT    – Internal agent-server port (default: 18000)
 #   AUTOMATION_PORT      – Internal automation port (default: 18001)
-#   AGENT_CANVAS_BASE_PATH – Static frontend mount path (default: /canvas)
 #   VSCODE_PORT          – Internal editor port (default: 8001). The image does
 #                          not EXPOSE it and the editor is reached through
 #                          VSCODE_BASE_PATH on $PORT, but openvscode-server
@@ -25,24 +31,11 @@
 #                          token in front of it.
 #   VSCODE_BASE_PATH     – Path prefix the editor is served under on $PORT
 #                          (default: /vscode). Exported to agent-server as
-#                          OH_VSCODE_BASE_PATH and routed by the static server.
+#                          OH_VSCODE_BASE_PATH and routed by the backend proxy.
 #                          agent-server's own OH_VSCODE_PORT / OH_VSCODE_BASE_PATH
 #                          take precedence over these aliases; whichever is set,
 #                          one effective pair drives both the editor process and
 #                          the proxy route.
-#   PUBLIC_MODE_PORT     – If set, starts a second static server on this port
-#                          with --auth-required (no session key injected)
-#   MARS_WEB             – Set to exactly 1 to opt in to the experimental
-#                          DigitalOcean web bridge on $PORT (off by default).
-#                          The public-mode server never hosts it.
-#   MARS_WEB_KEY         – Key the bridge's /mars/* routes require (defaults to
-#                          the session API key; a different key turns off
-#                          pairing another device)
-#   MARS_TOKEN           – DigitalOcean personal access token to sign the bridge
-#                          in with at start (needs MARS_WEB=1)
-#   AGENT_CANVAS_ALLOW_LAN_SESSION_KEY – Set to true only when the published
-#                          host port is restricted to loopback and you accept
-#                          embedding the session key in the served HTML
 #   OH_SECRET_KEY        – Secret key for settings encryption (auto-generated
 #                          and persisted if not provided)
 #   OPENHANDS_AUTOMATION_API_KEY – Override automation backend auth key
@@ -730,121 +723,46 @@ if wait "$WAIT_PID1"; then
 fi
 wait "$WAIT_PID2"
 
-# ── 4. Start static server (frontend + proxy) ────────────────────────────────
-log "Starting frontend + proxy on port $PORT..."
+# ── 4. Start backend proxy ───────────────────────────────────────────────────
+log "Starting backend proxy on port $PORT..."
 
-# Describe the local runtime services so the frontend can populate the agent's
-# <RUNTIME_SERVICES> system-prompt block (without it the agent does not know how
-# to reach the local automation backend and falls back to the cloud API). These
-# URLs are runtime config (overridable at `docker run`), so build the JSON here
-# from the sandbox-facing URLs the entrypoint already exports. static-server.mjs
-# appends it to /server_info as runtime_services and also injects the legacy
-# window global for older frontend bundles.
+# Describe the local runtime services so a frontend (local or on a different
+# origin) can populate the agent's <RUNTIME_SERVICES> system-prompt block
+# (without it the agent does not know how to reach the local automation
+# backend and falls back to the cloud API). These URLs are runtime config
+# (overridable at `docker run`), so build the JSON here from the
+# sandbox-facing URLs the entrypoint already exports. backend-proxy.mjs
+# appends it to /server_info as runtime_services, same as static-server.mjs
+# did in the combined image.
 RUNTIME_SERVICES_INFO="$(node /opt/agent-canvas/runtime-services-info.mjs \
   --mode docker \
   --agent-host-alias 127.0.0.1 \
   --agent-server-url "$AGENT_SERVER_URL" \
   --automation-url "$AUTOMATION_BASE_URL")"
 
-# EFFECTIVE_SESSION_KEY is set above from LOCAL_BACKEND_API_KEY or the persisted api-key.txt.
 # Binding every interface is required so Docker published ports can reach the
-# process: :: (dual-stack), or 0.0.0.0 on kernels without IPv6, where binding ::
-# fails with EAFNOSUPPORT. Because the container cannot tell whether the host
-# published that port on loopback or every interface, session-key injection
-# stays disabled unless the operator explicitly opts in.
-STATIC_SERVER_BIND_HOST="::"
+# process: :: (dual-stack), or 0.0.0.0 on kernels without IPv6, where binding
+# :: fails with EAFNOSUPPORT.
+PROXY_BIND_HOST="::"
 if [ ! -e /proc/net/if_inet6 ]; then
-  log "IPv6 is not available; binding the frontend to 0.0.0.0."
-  STATIC_SERVER_BIND_HOST="0.0.0.0"
+  log "IPv6 is not available; binding the proxy to 0.0.0.0."
+  PROXY_BIND_HOST="0.0.0.0"
 fi
-# >>> docker-session-key-policy: extracted by the regression test below.
-STATIC_SERVER_SESSION_KEY_ARGS=()
-if [ "${AGENT_CANVAS_ALLOW_LAN_SESSION_KEY:-false}" = "true" ]; then
-  log "WARNING: Embedding the session API key in frontend HTML; publish port $PORT on host loopback only."
-  STATIC_SERVER_SESSION_KEY_ARGS+=(--allow-lan-session-key)
-fi
-# <<< docker-session-key-policy
-# Pass the key in the child environment, not its process arguments.
-SESSION_API_KEY="$EFFECTIVE_SESSION_KEY" node /opt/agent-canvas/static-server.mjs \
+
+node /opt/agent-canvas/backend-proxy.mjs \
   --port "$PORT" \
-  --host "$STATIC_SERVER_BIND_HOST" \
-  "${STATIC_SERVER_SESSION_KEY_ARGS[@]}" \
-  --dir /opt/agent-canvas/frontend \
-  --base-path "$AGENT_CANVAS_BASE_PATH" \
+  --host "$PROXY_BIND_HOST" \
+  --agent-server-url "http://127.0.0.1:${AGENT_SERVER_PORT}" \
   --runtime-services-info "$RUNTIME_SERVICES_INFO" \
   --route "/api/automation=http://127.0.0.1:${AUTOMATION_PORT}" \
-  --route "/api=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/server_info=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/sockets=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/alive=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/health=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/ready=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/docs=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/redoc=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-  --route "/openapi.json=http://127.0.0.1:${AGENT_SERVER_PORT}" \
   --route "$VSCODE_ROUTE" \
-  --vscode-base-path "$VSCODE_BASE_PATH" \
   --no-referrer-prefix "$VSCODE_BASE_PATH" &
-STATIC_PID=$!
-PIDS+=("$STATIC_PID")
-
-# ── 5. (Optional) Public-mode static server ─────────────────────────────────
-# When PUBLIC_MODE_PORT is set, start a second static-server instance that
-# serves the same frontend WITHOUT injecting the session key into the HTML
-# (--auth-required). This is used by auth-mode E2E tests to verify the
-# ApiKeyEntryScreen gate, key rotation recovery, etc.
-#
-# Neither the editor route nor --vscode-base-path is registered here, and the
-# pair is deliberate: the route is what would serve the editor, and the flag is
-# what tells the frontend this origin can. Omitting only the route would leave
-# the control rendering and falling through to the SPA, because the agent-server
-# it shares with the main instance still reports the editor as available.
-#
-# --auth-required only
-# controls whether the session key is injected into the served HTML; the
-# dispatcher matches routes before it reaches that flag, so proxied paths are
-# not gated by it. The routes above are safe on that footing because
-# agent-server enforces the session key itself, but the editor's own
-# credential is the connection token agent-server puts in the query string —
-# and agent-server derives that token from session_api_keys[0], so it is the
-# same secret that authenticates /api. Registering the route here would put
-# that secret in a browser-navigable URL on the origin that exists precisely
-# to test the unauthenticated case, where it would persist in history and
-# leak by Referer from the workbench's own subresources.
-#
-# The token's scope is upstream's to fix and is tracked in
-# OpenHands/software-agent-sdk#4317; if the editor gets a credential of its own,
-# this exclusion and the --no-referrer-prefix below can both be revisited.
-#
-# MARS_WEB=0 keeps the DigitalOcean bridge on the main instance only. This one
-# binds every interface with no key, so an opted-in container would otherwise
-# warn on every start, or, with MARS_WEB_KEY set, host a second bridge with its
-# own sign-in state.
-if [ -n "${PUBLIC_MODE_PORT:-}" ]; then
-  log "Starting public-mode frontend on port $PUBLIC_MODE_PORT (--auth-required)..."
-  MARS_WEB=0 node /opt/agent-canvas/static-server.mjs \
-    --port "$PUBLIC_MODE_PORT" \
-    --host "$STATIC_SERVER_BIND_HOST" \
-    --dir /opt/agent-canvas/frontend \
-    --base-path "$AGENT_CANVAS_BASE_PATH" \
-    --auth-required \
-    --runtime-services-info "$RUNTIME_SERVICES_INFO" \
-    --route "/api/automation=http://127.0.0.1:${AUTOMATION_PORT}" \
-    --route "/api=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/server_info=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/sockets=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/alive=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/health=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/ready=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/docs=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/redoc=http://127.0.0.1:${AGENT_SERVER_PORT}" \
-    --route "/openapi.json=http://127.0.0.1:${AGENT_SERVER_PORT}" &
-  PIDS+=($!)
-fi
+PROXY_PID=$!
+PIDS+=("$PROXY_PID")
 
 log "All services started. Unified entry point: http://0.0.0.0:${PORT}/"
 
-# Keep the container alive while the static-server (ingress) is running.
+# Keep the container alive while the backend proxy (ingress) is running.
 # Automation-backend crashes are tolerated — the proxy returns 502 for downed
 # routes, matching the non-Docker path where each service is an independent
 # host process.  A dead agent-server is not: every proxied route depends on it,
@@ -853,14 +771,14 @@ log "All services started. Unified entry point: http://0.0.0.0:${PORT}/"
 # Pattern: `sleep & wait $!` makes `wait` (a bash builtin) the foreground
 # operation.  Unlike a bare `sleep`, the builtin `wait` is interrupted
 # immediately when a trapped signal (SIGTERM/SIGINT) arrives, so cleanup()
-# fires without delay.  The loop re-checks the static-server PID every 10 s so
-# the container exits promptly if the ingress process dies on its own.
-while kill -0 "$STATIC_PID" 2>/dev/null; do
+# fires without delay.  The loop re-checks the proxy PID every 10 s so the
+# container exits promptly if the ingress process dies on its own.
+while kill -0 "$PROXY_PID" 2>/dev/null; do
   sleep 10 & wait $!
   if ! track_agent_server_liveness; then
     log_error "Agent server on port $AGENT_SERVER_PORT stopped responding — exiting so the restart policy can recover the stack"
     exit 1
   fi
 done
-log_error "Static server (PID $STATIC_PID) exited"
+log_error "Backend proxy (PID $PROXY_PID) exited"
 exit 1

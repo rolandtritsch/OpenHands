@@ -1374,20 +1374,17 @@ describe("static-server.mjs MARS web bridge (Docker arguments)", () => {
     ).toBe(true);
   });
 
-  // The public-mode instance binds `::` with no key, so a container-wide
-  // MARS_WEB=1 would make it warn on every start, or, with MARS_WEB_KEY set
-  // too, host a second bridge with its own sign-in state.
-  it("pins the entrypoint's public-mode instance to MARS_WEB=0", () => {
+  // The frontend-final Docker image starts exactly one static-server instance
+  // (docker/entrypoint-frontend.sh); there is no second public-mode instance
+  // to collide with it, unlike the combined image this split replaced.
+  it("starts exactly one static-server instance from the frontend entrypoint", () => {
     const entrypoint = readFileSync(
-      path.resolve(import.meta.dirname, "../../docker/entrypoint.sh"),
+      path.resolve(import.meta.dirname, "../../docker/entrypoint-frontend.sh"),
       "utf-8",
     );
     expect(
       entrypoint.match(/^.*node \/opt\/agent-canvas\/static-server\.mjs/gm),
-    ).toEqual([
-      'SESSION_API_KEY="$EFFECTIVE_SESSION_KEY" node /opt/agent-canvas/static-server.mjs',
-      "  MARS_WEB=0 node /opt/agent-canvas/static-server.mjs",
-    ]);
+    ).toEqual(["exec node /opt/agent-canvas/static-server.mjs"]);
   });
 
   it.each([undefined, "0"])(

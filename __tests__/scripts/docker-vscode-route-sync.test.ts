@@ -3,11 +3,11 @@
 // Drift-detection for the Docker install path's editor route.
 //
 // The VSCode button advertises a URL built by agent-server from
-// OH_VSCODE_BASE_PATH, and that URL only resolves because the static server
+// OH_VSCODE_BASE_PATH, and that URL only resolves because the backend proxy
 // carries a route for the same prefix to the same port. Those two facts live in
-// separate files (docker/entrypoint.sh, config/defaults.json via the Dockerfile's
-// generated defaults.env), so nothing but a test stops them drifting apart and
-// leaving a button that points at the canvas shell instead of the editor.
+// separate files (docker/entrypoint-backend.sh, config/defaults.json via the
+// Dockerfile's generated defaults.env), so nothing but a test stops them
+// drifting apart and leaving a button that points nowhere.
 //
 // The npm launcher's equivalent wiring is covered in dev-with-automation.test.ts
 // against the real functions. This file covers the shell/Docker half: the
@@ -33,17 +33,23 @@ const defaults = JSON.parse(read("config/defaults.json")) as {
   ports: { vscode: number; proxy: number };
   paths: { vscodeBasePath: string };
 };
-const entrypoint = read("docker/entrypoint.sh");
+const entrypoint = read("docker/entrypoint-backend.sh");
 const dockerfile = read("docker/Dockerfile");
 
-// Both static-server invocations (the normal one and the --auth-required
-// public-mode one started when PUBLIC_MODE_PORT is set) must carry the route;
-// the public-mode server is what the auth-mode E2E suite drives.
-function staticServerInvocations(): string[] {
-  return entrypoint
-    .split("node /opt/agent-canvas/static-server.mjs")
-    .slice(1)
-    .map((chunk) => chunk.split("\nSTATIC_PID")[0].split("\n  PIDS")[0]);
+// The backend image's trimmed proxy (backend-proxy.mjs) is the only
+// consumer of the editor route now — there is no separate public-mode
+// instance in the split images, and no local frontend to advertise the
+// editor through HTML injection (that was static-server's --vscode-base-path
+// flag; see the open question in the PR description about how a
+// separately-hosted frontend learns a given backend serves an editor).
+function backendProxyInvocation(): string {
+  const chunks = entrypoint.split("node /opt/agent-canvas/backend-proxy.mjs");
+  if (chunks.length < 2) {
+    throw new Error(
+      "docker/entrypoint-backend.sh does not invoke backend-proxy.mjs",
+    );
+  }
+  return chunks[1].split("\nPROXY_PID")[0];
 }
 
 // ── Executing the entrypoint's editor-config block ──────────────────────────
@@ -60,7 +66,7 @@ function editorConfigBlock(): string {
   const end = entrypoint.indexOf(BLOCK_END);
   if (start === -1 || end === -1) {
     throw new Error(
-      `docker/entrypoint.sh is missing the "${BLOCK_START}"/"${BLOCK_END}" markers; ` +
+      `docker/entrypoint-backend.sh is missing the "${BLOCK_START}"/"${BLOCK_END}" markers; ` +
         "the editor-config block can no longer be located, so its behavior is untested.",
     );
   }
@@ -131,14 +137,9 @@ describe("docker editor route", () => {
     expect(dockerfile).toContain("'CONFIG_VSCODE_PORT=' + c.ports.vscode");
   });
 
-  it("registers the editor route on the normal static-server instance", () => {
-    const invocations = staticServerInvocations();
-    // Normal + public-mode. If this count changes, decide deliberately which
-    // of the two the new instance resembles.
-    expect(invocations).toHaveLength(2);
-
-    const [normal] = invocations;
-    expect(normal).toContain('--route "$VSCODE_ROUTE"');
+  it("registers the editor route on the backend proxy", () => {
+    const invocation = backendProxyInvocation();
+    expect(invocation).toContain('--route "$VSCODE_ROUTE"');
 
     // The route string is assigned once, beside the exports it is derived
     // from. Two independently-built route strings are the drift this whole
@@ -147,44 +148,13 @@ describe("docker editor route", () => {
     expect(assignments).toHaveLength(1);
   });
 
-  it("advertises the editor prefix on the instance that routes it", () => {
-    // Routing the editor and telling the frontend about it are the same
-    // decision. static-server refuses to start if the advertised prefix has no
-    // route, so this pins the other direction: an instance that routes the
-    // editor must also advertise it, or the control never renders and the
-    // feature is silently off.
-    const [normal] = staticServerInvocations();
-    expect(normal).toContain('--vscode-base-path "$VSCODE_BASE_PATH"');
-  });
-
-  it("keeps the editor off the public-mode (--auth-required) instance", () => {
-    // --auth-required only decides whether the session key is injected into
-    // the served HTML: the dispatcher matches routes before consulting it, so
-    // it does not gate proxied paths. The other routes are safe on that
-    // footing because agent-server checks the session key itself, but the
-    // editor's own credential is the connection token in its query string,
-    // and agent-server derives that from session_api_keys[0] — the same secret
-    // that authenticates /api. Routing it here would publish that secret in a
-    // browser-navigable URL on the origin whose whole purpose is to exercise
-    // the unauthenticated case.
-    const publicMode = staticServerInvocations().find((invocation) =>
-      invocation.includes("--auth-required"),
-    );
-    expect(publicMode).toBeDefined();
-    expect(publicMode).not.toContain("VSCODE_ROUTE");
-    // And it must not advertise one either. Omitting only the route would
-    // leave the control rendering — the agent-server this instance shares with
-    // the main one still reports the editor as available — and the click would
-    // fall through to the SPA.
-    expect(publicMode).not.toContain("--vscode-base-path");
-  });
-
   it("sends Referrer-Policy: no-referrer on the editor path", () => {
     // The advertised URL carries the connection token as a query parameter and
     // the workbench loads webviews, previews and extension content from that
     // document, so a Referer would carry the token to each of them.
-    const [normal] = staticServerInvocations();
-    expect(normal).toContain('--no-referrer-prefix "$VSCODE_BASE_PATH"');
+    expect(backendProxyInvocation()).toContain(
+      '--no-referrer-prefix "$VSCODE_BASE_PATH"',
+    );
   });
 
   it("routes the editor to its own port, not the agent-server", () => {
