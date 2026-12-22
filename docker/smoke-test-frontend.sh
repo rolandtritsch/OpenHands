@@ -65,8 +65,14 @@ curl -fsS -o /dev/null --max-time 5 "$READY_URL" ||
 # curl only sees the HTML shell, which answers 200 even when the router
 # matches no route: in 1.36.0 the basename became "/canvas/", so "/canvas"
 # (where sign-in lands) rendered a blank page (#19405). Open it in a browser
-# when Playwright is set up.
-node "$(dirname "$0")/smoke-canvas-page.cjs" "http://127.0.0.1:${PORT}" "$BASE_PATH" ||
-  fail "Canvas at ${BASE_PATH} rendered a blank page"
+# when Playwright is set up -- the CI workflow only installs it once (the
+# rendered page is identical across arches), so skip this check rather than
+# crash on a missing module when it isn't on NODE_PATH.
+if node -e "require.resolve('playwright')" >/dev/null 2>&1; then
+  node "$(dirname "$0")/smoke-canvas-page.cjs" "http://127.0.0.1:${PORT}" "$BASE_PATH" ||
+    fail "Canvas at ${BASE_PATH} rendered a blank page"
+else
+  echo "playwright not installed -- skipping in-browser render check"
+fi
 
 echo "Smoke test passed for ${IMAGE}"
