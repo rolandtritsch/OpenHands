@@ -236,8 +236,12 @@ jobs:
             echo "OPENHANDS_BUILD_GIT_SHA=${RELEVANT_SHA}"
             echo "OPENHANDS_BUILD_GIT_REF=${RELEVANT_REF}"
             echo "AGENT_CANVAS_VERSION=${AGENT_CANVAS_VERSION}"
+            # AGENT_SERVER_IMAGE is a global ARG referenced in backend-final's
+            # FROM line -- buildkit resolves every FROM in the file during
+            # its initial parse, regardless of --target, so it must never be
+            # blank even when building frontend-final, which doesn't use it.
+            echo "AGENT_SERVER_IMAGE=${AGENT_SERVER_IMAGE}"
             if [ "$TARGET" = "backend" ]; then
-              echo "AGENT_SERVER_IMAGE=${AGENT_SERVER_IMAGE}"
               echo "AGENT_SERVER_VERSION=${AGENT_SERVER_VERSION}"
               echo "AUTOMATION_VERSION=${AUTOMATION_VERSION}"
             else
