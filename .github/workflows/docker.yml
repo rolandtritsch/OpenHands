@@ -18,10 +18,14 @@ on:
         description: Automation server version (pip)
         type: string
         default: ""
-      image:
-        description: GHCR image name
+      backend_image:
+        description: GHCR backend image name
         type: string
-        default: ghcr.io/rolandtritsch/openhands
+        default: ghcr.io/rolandtritsch/openhands-backend
+      frontend_image:
+        description: GHCR frontend image name
+        type: string
+        default: ghcr.io/rolandtritsch/openhands-frontend
 
 # Cancel redundant runs for the same branch/PR.
 concurrency:
@@ -33,17 +37,21 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ${{ inputs.image != '' && inputs.image || 'ghcr.io/rolandtritsch/openhands' }}
   # Use the PR head SHA for PR events so tags point at the actual code.
   RELEVANT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
   RELEVANT_REF: ${{ github.head_ref != '' && format('refs/heads/{0}', github.head_ref) || github.ref }}
 
 jobs:
   # ═══════════════════════════════════════════════════════════════════════════
-  # Build & Push (per-architecture, native runners)
+  # Build & Push (per-target, per-architecture, native runners)
+  #
+  # Two independently buildable images come out of docker/Dockerfile:
+  #   backend  -> --target backend-final  -> ghcr.io/rolandtritsch/openhands-backend
+  #   frontend -> --target frontend-final -> ghcr.io/rolandtritsch/openhands-frontend
+  # Crossed with the two native-runner architectures, that's four build jobs.
   # ═══════════════════════════════════════════════════════════════════════════
   build-and-push-image:
-    name: Build & Push (${{ matrix.arch }})
+    name: Build & Push (${{ matrix.target }}, ${{ matrix.arch }})
     # Skip fork PRs — they cannot authenticate to GHCR.
     if: >
       github.event_name == 'push' ||
@@ -54,16 +62,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - target: backend
+            arch: amd64
             runner: ubuntu-24.04
             platform: linux/amd64
-          - arch: arm64
+          - target: backend
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - target: frontend
+            arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - target: frontend
+            arch: arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
 
     env:
+      TARGET: ${{ matrix.target }}
       ARCH: ${{ matrix.arch }}
       PLATFORM: ${{ matrix.platform }}
 
@@ -105,11 +124,22 @@ jobs:
           DEFAULT_AGENT_SERVER_IMAGE: ${{ steps.config.outputs.default_agent_server_image }}
           AUTOMATION_VERSION_INPUT: ${{ inputs.automation_version }}
           DEFAULT_AUTOMATION_VERSION: ${{ steps.config.outputs.default_automation_version }}
+          BACKEND_IMAGE_INPUT: ${{ inputs.backend_image }}
+          FRONTEND_IMAGE_INPUT: ${{ inputs.frontend_image }}
           POSTHOG_STAGING_KEY: ${{ vars.POSTHOG_STAGING_KEY }}
           POSTHOG_PROD_KEY: ${{ vars.POSTHOG_PROD_KEY }}
         run: |
           SHORT_SHA=$(echo "$RELEVANT_SHA" | cut -c1-7)
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          # Resolve this cell's image name: workflow_dispatch input (per target)
+          # overrides the GHCR repo each target publishes to.
+          if [ "$TARGET" = "backend" ]; then
+            IMAGE="${BACKEND_IMAGE_INPUT:-ghcr.io/rolandtritsch/openhands-backend}"
+          else
+            IMAGE="${FRONTEND_IMAGE_INPUT:-ghcr.io/rolandtritsch/openhands-frontend}"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
 
           # Resolve agent-server base image (input override > config/defaults.json)
           if [ -n "$AGENT_SERVER_IMAGE_INPUT" ]; then
@@ -181,38 +211,63 @@ jobs:
           fi
 
           echo "=== Build outputs ==="
+          echo "Image: $IMAGE"
           echo "Short SHA: $SHORT_SHA"
           echo "Tags: $TAGS"
           echo "===================="
 
-      - name: Build & Push (${{ matrix.arch }})
+      # Build args differ by target: backend-final needs the agent-server/
+      # automation pins, frontend-final needs the Vite build args baked into
+      # the static bundle. AGENT_CANVAS_VERSION and the git provenance args
+      # are used by both targets' LABELs.
+      - name: Compute build args
+        id: build_args
+        env:
+          AGENT_SERVER_IMAGE: ${{ steps.prep.outputs.agent_server_image }}
+          AGENT_SERVER_VERSION: ${{ steps.config.outputs.agent_server_version }}
+          AUTOMATION_VERSION: ${{ steps.prep.outputs.automation_version }}
+          AGENT_CANVAS_VERSION: ${{ steps.config.outputs.agent_canvas_version }}
+          CANVAS_BASE_PATH: ${{ steps.config.outputs.canvas_base_path }}
+          POSTHOG_API_KEY: ${{ steps.prep.outputs.posthog_api_key }}
+          POSTHOG_SURVEY_ID: ${{ vars.POSTHOG_SURVEY_ID }}
+        run: |
+          {
+            echo "args<<EOF"
+            echo "OPENHANDS_BUILD_GIT_SHA=${RELEVANT_SHA}"
+            echo "OPENHANDS_BUILD_GIT_REF=${RELEVANT_REF}"
+            echo "AGENT_CANVAS_VERSION=${AGENT_CANVAS_VERSION}"
+            if [ "$TARGET" = "backend" ]; then
+              echo "AGENT_SERVER_IMAGE=${AGENT_SERVER_IMAGE}"
+              echo "AGENT_SERVER_VERSION=${AGENT_SERVER_VERSION}"
+              echo "AUTOMATION_VERSION=${AUTOMATION_VERSION}"
+            else
+              echo "VITE_POSTHOG_API_KEY=${POSTHOG_API_KEY}"
+              echo "VITE_POSTHOG_SURVEY_ID=${POSTHOG_SURVEY_ID}"
+              echo "VITE_BASE_PATH=${CANVAS_BASE_PATH}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & Push (${{ matrix.target }}, ${{ matrix.arch }})
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile
+          target: ${{ matrix.target }}-final
           platforms: ${{ matrix.platform }}
           push: true
           tags: ${{ steps.prep.outputs.tags }}
-          build-args: |
-            AGENT_SERVER_IMAGE=${{ steps.prep.outputs.agent_server_image }}
-            AGENT_SERVER_VERSION=${{ steps.config.outputs.agent_server_version }}
-            AUTOMATION_VERSION=${{ steps.prep.outputs.automation_version }}
-            AGENT_CANVAS_VERSION=${{ steps.config.outputs.agent_canvas_version }}
-            OPENHANDS_BUILD_GIT_SHA=${{ env.RELEVANT_SHA }}
-            OPENHANDS_BUILD_GIT_REF=${{ env.RELEVANT_REF }}
-            VITE_POSTHOG_API_KEY=${{ steps.prep.outputs.posthog_api_key }}
-            VITE_POSTHOG_SURVEY_ID=${{ vars.POSTHOG_SURVEY_ID }}
-            VITE_BASE_PATH=${{ steps.config.outputs.canvas_base_path }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: ${{ steps.build_args.outputs.args }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
           provenance: true
           sbom: true
 
-      # A browser for the smoke test's Canvas page check. The page is the same
-      # on both arches, so only amd64 pays for the install.
+      # A browser for the smoke test's Canvas page check (frontend only). The
+      # page is the same on both arches, so only amd64 pays for the install.
       - name: Install Playwright for the page check
-        if: matrix.arch == 'amd64'
+        if: matrix.target == 'frontend' && matrix.arch == 'amd64'
         run: |
           PLAYWRIGHT_VERSION=$(node -p "require('./package.json').devDependencies['@playwright/test']")
           npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-package-lock "playwright@${PLAYWRIGHT_VERSION}"
@@ -221,17 +276,26 @@ jobs:
 
       # Boot the image before merge-manifests publishes the multi-arch tags
       # (including `latest`): a missing COPY only shows up at runtime (#18342).
-      - name: Smoke test (${{ matrix.arch }})
+      - name: Smoke test (${{ matrix.target }}, ${{ matrix.arch }})
         env:
           # An explicit agent_server_image override may ship another version.
-          EXPECTED_AGENT_SERVER_VERSION: ${{ inputs.agent_server_image == '' && steps.config.outputs.agent_server_version || '' }}
-          SMOKE_CANVAS_BASE_PATH: ${{ matrix.arch == 'amd64' && steps.config.outputs.canvas_base_path || '' }}
-        run: docker/smoke-test.sh "${IMAGE}@${{ steps.build.outputs.digest }}"
+          EXPECTED_AGENT_SERVER_VERSION: ${{ matrix.target == 'backend' && inputs.agent_server_image == '' && steps.config.outputs.agent_server_version || '' }}
+          SMOKE_CANVAS_BASE_PATH: ${{ matrix.target == 'frontend' && matrix.arch == 'amd64' && steps.config.outputs.canvas_base_path || '' }}
+        run: |
+          IMAGE="${{ steps.prep.outputs.image }}"
+          digest="${{ steps.build.outputs.digest }}"
+          if [ "$TARGET" = "backend" ]; then
+            docker/smoke-test-backend.sh "${IMAGE}@${digest}"
+          else
+            docker/smoke-test-frontend.sh "${IMAGE}@${digest}"
+          fi
 
-      - name: Summary (${{ matrix.arch }})
+      - name: Summary (${{ matrix.target }}, ${{ matrix.arch }})
         env:
           TAGS: ${{ steps.prep.outputs.tags }}
+          IMAGE: ${{ steps.prep.outputs.image }}
         run: |
+          echo "Target: $TARGET"
           echo "Image: $IMAGE"
           echo "Architecture: ${{ matrix.arch }}"
           echo "Platform: ${{ matrix.platform }}"
@@ -242,11 +306,13 @@ jobs:
       - name: Save build info for consolidation
         env:
           TAGS: ${{ steps.prep.outputs.tags }}
+          IMAGE: ${{ steps.prep.outputs.image }}
           AGENT_SERVER_IMAGE: ${{ steps.prep.outputs.agent_server_image }}
           AUTOMATION_VERSION: ${{ steps.prep.outputs.automation_version }}
         run: |
           mkdir -p build-info
           jq -n \
+            --arg target "$TARGET" \
             --arg arch "${{ matrix.arch }}" \
             --arg image "$IMAGE" \
             --arg short_sha "${{ steps.prep.outputs.short_sha }}" \
@@ -256,43 +322,50 @@ jobs:
             --arg platform "${{ matrix.platform }}" \
             --arg git_sha "${{ env.RELEVANT_SHA }}" \
             --arg git_ref "$RELEVANT_REF" \
-            '{arch: $arch, image: $image, short_sha: $short_sha, tags: $tags, agent_server_image: $agent_server_image, automation_version: $automation_version, platform: $platform, git_sha: $git_sha, git_ref: $git_ref}' \
-            > "build-info/${{ matrix.arch }}.json"
-          cat "build-info/${{ matrix.arch }}.json"
+            '{target: $target, arch: $arch, image: $image, short_sha: $short_sha, tags: $tags, agent_server_image: $agent_server_image, automation_version: $automation_version, platform: $platform, git_sha: $git_sha, git_ref: $git_ref}' \
+            > "build-info/${TARGET}-${{ matrix.arch }}.json"
+          cat "build-info/${TARGET}-${{ matrix.arch }}.json"
 
       - name: Upload build info artifact
         uses: actions/upload-artifact@v7
         with:
-          name: build-info-${{ matrix.arch }}
-          path: build-info/${{ matrix.arch }}.json
+          name: build-info-${{ matrix.target }}-${{ matrix.arch }}
+          path: build-info/${{ matrix.target }}-${{ matrix.arch }}.json
           retention-days: 1
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # Merge Multi-Arch Manifests
+  # Merge Multi-Arch Manifests (once per target)
   # ═══════════════════════════════════════════════════════════════════════════
   merge-manifests:
-    name: Merge Multi-Arch Manifests
+    name: Merge Multi-Arch Manifests (${{ matrix.target }})
     needs: build-and-push-image
     if: >
       github.event_name == 'push' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
        !github.event.pull_request.head.repo.fork)
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [backend, frontend]
     runs-on: ubuntu-24.04
     steps:
       - name: Download build info artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: build-info-*
+          pattern: build-info-${{ matrix.target }}-*
           merge-multiple: true
           path: build-info
 
-      - name: Extract SHORT_SHA from build info
-        id: get_sha
+      - name: Extract image and SHORT_SHA from build info
+        id: get_meta
         run: |
-          SHORT_SHA=$(jq -r '.short_sha' build-info/amd64.json)
+          SHORT_SHA=$(jq -r '.short_sha' "build-info/${{ matrix.target }}-amd64.json")
+          IMAGE=$(jq -r '.image' "build-info/${{ matrix.target }}-amd64.json")
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "Using SHORT_SHA: $SHORT_SHA"
+          echo "Using IMAGE: $IMAGE"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -306,16 +379,18 @@ jobs:
 
       - name: Create and push multi-arch manifests
         id: create_manifests
+        env:
+          IMAGE: ${{ steps.get_meta.outputs.image }}
         run: |
           # Validate both architectures built successfully
-          if [[ ! -f build-info/amd64.json ]] || [[ ! -f build-info/arm64.json ]]; then
-            echo "::error::Missing architecture builds (need both amd64.json and arm64.json)"
+          if [[ ! -f "build-info/${{ matrix.target }}-amd64.json" ]] || [[ ! -f "build-info/${{ matrix.target }}-arm64.json" ]]; then
+            echo "::error::Missing architecture builds for ${{ matrix.target }} (need both amd64.json and arm64.json)"
             echo "Available: $(ls -1 build-info/*.json 2>/dev/null || echo 'none')"
             exit 1
           fi
 
-          SHORT_SHA=${{ steps.get_sha.outputs.short_sha }}
-          AMD64_TAGS_CSV=$(jq -r '.tags' build-info/amd64.json)
+          SHORT_SHA=${{ steps.get_meta.outputs.short_sha }}
+          AMD64_TAGS_CSV=$(jq -r '.tags' "build-info/${{ matrix.target }}-amd64.json")
           declare -A SEEN_MANIFEST_TAGS=()
           MANIFEST_TAGS=()
 
@@ -368,22 +443,23 @@ jobs:
           # Save manifest info for consolidation
           mkdir -p manifest-info
           jq -n \
+            --arg target "${{ matrix.target }}" \
             --arg image "$IMAGE" \
             --arg short_sha "$SHORT_SHA" \
             --arg manifest_tags "$MANIFEST_TAG_CSV" \
-            '{image: $image, short_sha: $short_sha, manifest_tags: $manifest_tags}' \
+            '{target: $target, image: $image, short_sha: $short_sha, manifest_tags: $manifest_tags}' \
             > manifest-info/manifests.json
           cat manifest-info/manifests.json
 
       - name: Upload manifest info artifact
         uses: actions/upload-artifact@v7
         with:
-          name: manifest-info
+          name: manifest-info-${{ matrix.target }}
           path: manifest-info/manifests.json
           retention-days: 1
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # Consolidate Build Information
+  # Consolidate Build Information (both images)
   # ═══════════════════════════════════════════════════════════════════════════
   consolidate-build-info:
     name: Consolidate Build Information
@@ -404,7 +480,8 @@ jobs:
       - name: Download manifest info artifacts
         uses: actions/download-artifact@v8
         with:
-          name: manifest-info
+          pattern: manifest-info-*
+          merge-multiple: false
           path: manifest-info
         continue-on-error: true
 
@@ -413,72 +490,89 @@ jobs:
         run: |
           echo "Processing build info artifacts..."
           ls -la build-info/
+          ls -la manifest-info/ 2>/dev/null || true
 
-          IMAGE=""
-          SHORT_SHA=""
-          ALL_TAGS=""
-          AGENT_SERVER_IMAGE=""
-          AUTOMATION_VERSION=""
-          GIT_SHA=""
-          GIT_REF=""
-          ARCHS=""
+          # Build one JSON object per target ({backend: {...}, frontend: {...}})
+          # so downstream steps report on both images without assuming there is
+          # only one.
+          TARGETS_JSON='{}'
 
-          for info_file in build-info/*.json; do
-            if [[ ! -f "$info_file" ]]; then
-              continue
-            fi
-            echo "=== Processing $info_file ==="
-            cat "$info_file"
+          for target in backend frontend; do
+            IMAGE=""
+            SHORT_SHA=""
+            ALL_TAGS=""
+            AGENT_SERVER_IMAGE=""
+            AUTOMATION_VERSION=""
+            GIT_SHA=""
+            GIT_REF=""
+            ARCHS=""
 
-            ARCH=$(jq -r '.arch' "$info_file")
-            FILE_IMAGE=$(jq -r '.image' "$info_file")
-            FILE_SHA=$(jq -r '.short_sha' "$info_file")
-            FILE_TAGS=$(jq -r '.tags' "$info_file")
+            for info_file in build-info/"${target}"-*.json; do
+              if [[ ! -f "$info_file" ]]; then
+                continue
+              fi
+              echo "=== Processing $info_file ==="
+              cat "$info_file"
+
+              ARCH=$(jq -r '.arch' "$info_file")
+              FILE_IMAGE=$(jq -r '.image' "$info_file")
+              FILE_SHA=$(jq -r '.short_sha' "$info_file")
+              FILE_TAGS=$(jq -r '.tags' "$info_file")
+
+              if [[ -z "$IMAGE" ]]; then
+                IMAGE="$FILE_IMAGE"
+                SHORT_SHA="$FILE_SHA"
+                AGENT_SERVER_IMAGE=$(jq -r '.agent_server_image' "$info_file")
+                AUTOMATION_VERSION=$(jq -r '.automation_version' "$info_file")
+                GIT_SHA=$(jq -r '.git_sha' "$info_file")
+                GIT_REF=$(jq -r '.git_ref' "$info_file")
+              fi
+
+              ARCHS="${ARCHS:+${ARCHS}, }${ARCH}"
+
+              if [[ -n "$FILE_TAGS" ]]; then
+                TAG_LIST=$(echo "$FILE_TAGS" | tr ',' '\n')
+                ALL_TAGS="${ALL_TAGS:+${ALL_TAGS}
+          }${TAG_LIST}"
+              fi
+            done
 
             if [[ -z "$IMAGE" ]]; then
-              IMAGE="$FILE_IMAGE"
-              SHORT_SHA="$FILE_SHA"
-              AGENT_SERVER_IMAGE=$(jq -r '.agent_server_image' "$info_file")
-              AUTOMATION_VERSION=$(jq -r '.automation_version' "$info_file")
-              GIT_SHA=$(jq -r '.git_sha' "$info_file")
-              GIT_REF=$(jq -r '.git_ref' "$info_file")
+              # No build-info for this target (e.g. a filtered re-run) — skip it
+              # rather than emit a bogus empty entry.
+              continue
             fi
 
-            ARCHS="${ARCHS:+${ARCHS}, }${ARCH}"
-
-            if [[ -n "$FILE_TAGS" ]]; then
-              TAG_LIST=$(echo "$FILE_TAGS" | tr ',' '\n')
+            # Add manifest tags for this target
+            MANIFEST_FILE="manifest-info/manifest-info-${target}/manifests.json"
+            if [[ -f "$MANIFEST_FILE" ]]; then
+              MANIFEST_TAG_CSV=$(jq -r '.manifest_tags' "$MANIFEST_FILE")
+              MANIFEST_TAG_LIST=$(echo "$MANIFEST_TAG_CSV" | tr ',' '\n' | sed "s|^|${IMAGE}:|")
               ALL_TAGS="${ALL_TAGS:+${ALL_TAGS}
-          }${TAG_LIST}"
+          }${MANIFEST_TAG_LIST}"
             fi
+
+            TARGET_SUMMARY=$(jq -n \
+              --arg image "$IMAGE" \
+              --arg short_sha "$SHORT_SHA" \
+              --arg all_tags "$ALL_TAGS" \
+              --arg archs "$ARCHS" \
+              --arg agent_server_image "$AGENT_SERVER_IMAGE" \
+              --arg automation_version "$AUTOMATION_VERSION" \
+              --arg git_sha "$GIT_SHA" \
+              --arg git_ref "$GIT_REF" \
+              --arg ghcr_url "https://github.com/rolandtritsch/openhands/pkgs/container/openhands-${target}" \
+              '{image: $image, short_sha: $short_sha, all_tags: $all_tags, architectures: $archs, agent_server_image: $agent_server_image, automation_version: $automation_version, git_sha: $git_sha, git_ref: $git_ref, ghcr_package_url: $ghcr_url}')
+
+            TARGETS_JSON=$(echo "$TARGETS_JSON" | jq --arg target "$target" --argjson summary "$TARGET_SUMMARY" '. + {($target): $summary}')
           done
 
-          # Add manifest tags
-          if [[ -f "manifest-info/manifests.json" ]]; then
-            MANIFEST_TAG_CSV=$(jq -r '.manifest_tags' manifest-info/manifests.json)
-            MANIFEST_TAG_LIST=$(echo "$MANIFEST_TAG_CSV" | tr ',' '\n' | sed "s|^|${IMAGE}:|")
-            ALL_TAGS="${ALL_TAGS:+${ALL_TAGS}
-          }${MANIFEST_TAG_LIST}"
-          fi
-
-          BUILD_SUMMARY=$(jq -n \
-            --arg image "$IMAGE" \
-            --arg short_sha "$SHORT_SHA" \
-            --arg all_tags "$ALL_TAGS" \
-            --arg archs "$ARCHS" \
-            --arg agent_server_image "$AGENT_SERVER_IMAGE" \
-            --arg automation_version "$AUTOMATION_VERSION" \
-            --arg git_sha "$GIT_SHA" \
-            --arg git_ref "$GIT_REF" \
-            --arg ghcr_url "https://github.com/rolandtritsch/openhands/pkgs/container/openhands" \
-            '{image: $image, short_sha: $short_sha, all_tags: $all_tags, architectures: $archs, agent_server_image: $agent_server_image, automation_version: $automation_version, git_sha: $git_sha, git_ref: $git_ref, ghcr_package_url: $ghcr_url}')
-
           echo "Consolidated build summary:"
-          echo "$BUILD_SUMMARY" | jq .
+          echo "$TARGETS_JSON" | jq .
 
           {
             echo 'build_summary<<EOF'
-            echo "$BUILD_SUMMARY"
+            echo "$TARGETS_JSON"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
@@ -503,14 +597,52 @@ jobs:
           echo "Build summary received:"
           echo "$BUILD_SUMMARY" | jq .
 
-          IMAGE=$(echo "$BUILD_SUMMARY" | jq -r '.image')
-          SHORT_SHA=$(echo "$BUILD_SUMMARY" | jq -r '.short_sha')
-          GHCR_URL=$(echo "$BUILD_SUMMARY" | jq -r '.ghcr_package_url')
-          ALL_TAGS=$(echo "$BUILD_SUMMARY" | jq -r '.all_tags')
-          ARCHS=$(echo "$BUILD_SUMMARY" | jq -r '.architectures')
-          AGENT_SERVER_IMAGE=$(echo "$BUILD_SUMMARY" | jq -r '.agent_server_image')
-          AUTOMATION_VERSION=$(echo "$BUILD_SUMMARY" | jq -r '.automation_version')
-          GIT_SHA=$(echo "$BUILD_SUMMARY" | jq -r '.git_sha')
+          render_image_section() {
+            local target="$1" title="$2"
+            local summary
+            summary=$(echo "$BUILD_SUMMARY" | jq --arg t "$target" '.[$t] // empty')
+            if [[ -z "$summary" ]]; then
+              echo "_${title} image: not built in this run._"
+              echo
+              return
+            fi
+
+            local image short_sha ghcr_url all_tags archs agent_server_image automation_version git_sha
+            image=$(echo "$summary" | jq -r '.image')
+            short_sha=$(echo "$summary" | jq -r '.short_sha')
+            ghcr_url=$(echo "$summary" | jq -r '.ghcr_package_url')
+            all_tags=$(echo "$summary" | jq -r '.all_tags')
+            archs=$(echo "$summary" | jq -r '.architectures')
+            agent_server_image=$(echo "$summary" | jq -r '.agent_server_image')
+            automation_version=$(echo "$summary" | jq -r '.automation_version')
+            git_sha=$(echo "$summary" | jq -r '.git_sha')
+
+            cat << SECTION
+          **${title}: \`${image}\`**
+
+          • **GHCR package:** ${ghcr_url}
+
+          | Component | Value |
+          |---|---|
+          | **Image** | \`${image}\` |
+          | **Architectures** | ${archs} |
+          $( [ "$target" = "backend" ] && printf '| **Agent Server** | `%s` |\n| **Automation** | `openhands-automation==%s` |\n' "$agent_server_image" "$automation_version" )
+          | **Commit** | \`${git_sha}\` |
+
+          \`\`\`bash
+          docker pull ${image}:sha-${short_sha}
+          \`\`\`
+
+          <details>
+          <summary>All tags pushed for this build</summary>
+
+          \`\`\`
+          ${all_tags}
+          \`\`\`
+          </details>
+
+          SECTION
+          }
 
           PR_CONTENT=$(cat << EOF
 
@@ -518,38 +650,14 @@ jobs:
           ---
           **🐳 Docker images for this PR**
 
-          • **GHCR package:** ${GHCR_URL}
-
-          | Component | Value |
-          |---|---|
-          | **Image** | \`${IMAGE}\` |
-          | **Architectures** | ${ARCHS} |
-          | **Agent Server** | \`${AGENT_SERVER_IMAGE}\` |
-          | **Automation** | \`openhands-automation==${AUTOMATION_VERSION}\` |
-          | **Commit** | \`${GIT_SHA}\` |
-
-          **Pull (multi-arch manifest)**
-          \`\`\`bash
-          # Multi-arch manifest — Docker automatically pulls the correct architecture
-          docker pull ${IMAGE}:sha-${SHORT_SHA}
-          \`\`\`
-
-          **Run**
-          \`\`\`bash
-          docker run -it --rm \\
-            -p 8000:8000 \\
-            ${IMAGE}:sha-${SHORT_SHA}
-          \`\`\`
-
-          **All tags pushed for this build**
-          \`\`\`
-          ${ALL_TAGS}
-          \`\`\`
+          $(render_image_section backend "Backend (Agent Server + Automation)")
+          $(render_image_section frontend "Frontend (static Canvas build)")
 
           **About Multi-Architecture Support**
-          - Each tag (e.g., \`sha-${SHORT_SHA}\`) is a **multi-arch manifest** supporting both **amd64** and **arm64**
+          - Each tag (e.g., \`sha-<short-sha>\`) is a **multi-arch manifest** supporting both **amd64** and **arm64**
           - Docker automatically pulls the correct architecture for your platform
-          - Individual architecture tags (e.g., \`sha-${SHORT_SHA}-amd64\`) are also available if needed
+          - Individual architecture tags (e.g., \`sha-<short-sha>-amd64\`) are also available if needed
+          - The backend and frontend images are built and tagged independently and may be deployed separately — see docs/SELF_HOSTING.md
           <!-- AGENT_CANVAS_DOCKER_END -->
           EOF
           )

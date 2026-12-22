@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
-# Start an agent-canvas image with no mounts and fail unless the unified
-# entry point (static-server on :8000, proxying /health to the agent-server)
-# answers and the container is still up after a stability window.
+# Start a backend-final image (Agent Server + Automation, no frontend) with
+# no mounts and fail unless the unified entry point (backend-proxy on :8000,
+# routing /api/automation to the automation service and everything else to
+# agent-server) answers on both routes and the container is still up after a
+# stability window.
 #
 # A unit test cannot catch a module that exists in scripts/ but was never
-# copied into the image (#18342): the frontend dies on startup and the
-# entrypoint takes the whole container down with it.
+# copied into the image (#18342): the entrypoint dies on startup and takes
+# the whole container down with it.
 #
-# Usage: docker/smoke-test.sh <image> [host-port]
-# Set SMOKE_CANVAS_BASE_PATH (e.g. /canvas) to also open the Canvas page in a
-# browser; that needs `playwright` on NODE_PATH and Chromium installed.
+# Usage: docker/smoke-test-backend.sh <image> [host-port]
 set -euo pipefail
 
-IMAGE="${1:?usage: docker/smoke-test.sh <image> [host-port]}"
+IMAGE="${1:?usage: docker/smoke-test-backend.sh <image> [host-port]}"
 PORT="${2:-8000}"
 READY_TIMEOUT="${SMOKE_READY_TIMEOUT:-300}"
 STABLE_SECONDS="${SMOKE_STABLE_SECONDS:-30}"
-NAME="agent-canvas-smoke-$$"
+NAME="agent-canvas-backend-smoke-$$"
 HEALTH_URL="http://127.0.0.1:${PORT}/health"
+AUTOMATION_HEALTH_URL="http://127.0.0.1:${PORT}/api/automation/health"
 
 cleanup() {
   status=$?
@@ -57,6 +58,13 @@ done
 curl -fsS -o /dev/null --max-time 5 "$HEALTH_URL" ||
   fail "${HEALTH_URL} stopped answering"
 
+# The automation service is reached only through the backend-proxy's
+# /api/automation route in this image (no published port of its own) — this
+# is the only way a split-image deployment confirms it is actually wired up,
+# not just that its process started.
+curl -fsS -o /dev/null --max-time 5 "$AUTOMATION_HEALTH_URL" ||
+  fail "${AUTOMATION_HEALTH_URL} stopped answering (automation not reachable through the proxy)"
+
 # The served agent-server comes from the base image, while system Python gets
 # its own copy as a dependency of openhands-workspace; a resolver conflict once
 # downgraded that copy silently (#17531). Check both against the release pin.
@@ -73,13 +81,6 @@ print(version("openhands-agent-server"))') ||
   [ "$installed" = "$EXPECTED_AGENT_SERVER_VERSION" ] ||
     fail "system Python has openhands-agent-server ${installed}, expected ${EXPECTED_AGENT_SERVER_VERSION}"
   docker exec "$NAME" python -m pip check || fail "pip check found broken requirements"
-fi
-
-# /health says nothing about the page: the 1.36.0 image served a blank Canvas
-# at its base path (#19405). Open it in a browser when Playwright is set up.
-if [ -n "${SMOKE_CANVAS_BASE_PATH:-}" ]; then
-  node "$(dirname "$0")/smoke-canvas-page.cjs" "http://127.0.0.1:${PORT}" "$SMOKE_CANVAS_BASE_PATH" ||
-    fail "Canvas at ${SMOKE_CANVAS_BASE_PATH} rendered a blank page"
 fi
 
 echo "Smoke test passed for ${IMAGE}"
