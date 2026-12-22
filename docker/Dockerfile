@@ -1,30 +1,41 @@
 # syntax=docker/dockerfile:1.7
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# agent-canvas all-in-one Docker image
+# agent-canvas Docker images
 #
-# Combines three services into a single image:
-#   1. Agent Server  — from ghcr.io/openhands/agent-server (upstream SDK image)
-#   2. Automation    — installed via pip from openhands-automation
-#   3. Frontend      — agent-canvas static build served by Node.js
+# Two independently buildable final targets share the frontend-build and
+# config-gen stages below:
 #
-# The entrypoint starts all three services and an ingress proxy that unifies
-# them behind a single port (default 8000):
-#   /api/automation/*  → automation backend (:18001)
-#   /api/*, /sockets   → agent server (:18000)
-#   /* (default)       → static frontend + SPA fallback
+#   backend-final   — Agent Server (upstream SDK image) + Automation + the
+#                      AoC-solver toolchain (git/gh/JDK/sbt), fronted by a
+#                      trimmed proxy (scripts/backend-proxy.mjs) on the
+#                      published port. No static frontend is served from this
+#                      image; it only carries the @openhands/extensions
+#                      package (the public skills catalog agent-server reads).
+#   frontend-final   — the static agent-canvas frontend build, served by
+#                      scripts/static-server.mjs. No Python/JDK/sbt, no
+#                      backend proxy routes — pure static files + SPA
+#                      fallback. Each backend is registered at runtime through
+#                      Settings → Add a backend (see docs/SELF_HOSTING.md).
+#
+# Select which to build with `docker build --target backend-final` or
+# `--target frontend-final` (scripts/docker-build.mjs wraps this).
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # ── Build args ────────────────────────────────────────────────────────────────
 # No hardcoded defaults — values are derived from config/defaults.json.
 # CI passes these via --build-arg; for local builds use:
-#   node scripts/docker-build.mjs          (recommended, reads JSON for you)
-#   docker build --build-arg AGENT_SERVER_IMAGE=... --build-arg AUTOMATION_VERSION=... -f docker/Dockerfile .
+#   node scripts/docker-build.mjs                      (recommended, reads JSON for you)
+#   docker build --target backend-final \
+#     --build-arg AGENT_SERVER_IMAGE=... --build-arg AUTOMATION_VERSION=... -f docker/Dockerfile .
 ARG AGENT_SERVER_IMAGE
 ARG AGENT_SERVER_VERSION
 ARG AUTOMATION_VERSION
 
 # ── Stage 1: Build frontend ──────────────────────────────────────────────────
+# Shared by both final targets: backend-final only needs the
+# @openhands/extensions package out of it, frontend-final needs the built
+# static bundle and the static-server's runtime node_modules.
 FROM node:24.22.1-slim AS frontend-build
 
 WORKDIR /build
@@ -55,6 +66,8 @@ RUN npm run build
 
 # ── Stage 1b: Generate shell-sourceable defaults from config/defaults.json ──
 # This avoids needing jq/python at container runtime to parse the JSON.
+# Shared by both final targets (backend-final reads the agent-server/
+# automation/vscode settings, frontend-final reads the canvas base path).
 FROM node:24.22.1-slim AS config-gen
 COPY config/defaults.json /tmp/
 RUN node -e " \
@@ -76,28 +89,24 @@ RUN node -e " \
   require('fs').writeFileSync('/tmp/defaults.env', lines.join('\n') + '\n'); \
 "
 
-# ── Stage 2: Combined image ──────────────────────────────────────────────────
-FROM ${AGENT_SERVER_IMAGE} AS final
+# ── Stage 2a: Backend image (Agent Server + Automation + AoC toolchain) ─────
+FROM ${AGENT_SERVER_IMAGE} AS backend-final
 
 ARG AUTOMATION_VERSION
 ARG AGENT_SERVER_VERSION
 ARG AGENT_SERVER_SDK_GIT_REF=""
 ARG OPENHANDS_BUILD_GIT_SHA=unknown
 ARG OPENHANDS_BUILD_GIT_REF=unknown
-ARG VITE_BASE_PATH="/canvas"
-ARG VITE_POSTHOG_API_KEY=""
 
 ARG AGENT_CANVAS_VERSION=dev
-LABEL org.opencontainers.image.title="agent-canvas"
-LABEL org.opencontainers.image.description="All-in-one agent-canvas: Agent Server + Automation + Frontend"
+LABEL org.opencontainers.image.title="agent-canvas-backend"
+LABEL org.opencontainers.image.description="agent-canvas backend: Agent Server + Automation"
 LABEL org.opencontainers.image.source="https://github.com/OpenHands/OpenHands"
 LABEL org.opencontainers.image.version="${AGENT_CANVAS_VERSION}"
 LABEL org.opencontainers.image.revision="${OPENHANDS_BUILD_GIT_SHA}"
 
 ENV AGENT_CANVAS_BUILD_GIT_SHA=${OPENHANDS_BUILD_GIT_SHA}
 ENV AGENT_CANVAS_BUILD_GIT_REF=${OPENHANDS_BUILD_GIT_REF}
-ENV AGENT_CANVAS_BASE_PATH=${VITE_BASE_PATH}
-ENV VITE_POSTHOG_API_KEY=${VITE_POSTHOG_API_KEY}
 
 USER root
 
@@ -177,42 +186,22 @@ RUN rm -rf /root/.cache/uv /root/.cache/pip \
            /home/openhands/.cache/uv /home/openhands/.cache/pip && \
     python -c 'from importlib.metadata import version; from packaging.version import Version; assert Version(version("filelock")) >= Version("4.2.9"), version("filelock")'
 
-# Copy the frontend build output.
-# react-router.config.ts unpacks build/client/ into build/ for non-Vercel builds.
-COPY --from=frontend-build /build/build /opt/agent-canvas/frontend
-
-# Copy the static-server scripts and their production runtime deps.
-COPY scripts/static-server.mjs /opt/agent-canvas/static-server.mjs
-COPY scripts/bind-host.mjs /opt/agent-canvas/bind-host.mjs
-COPY scripts/feature-policy.mjs /opt/agent-canvas/feature-policy.mjs
-# feature-policy.mjs reads ../config/features.json relative to itself.
-COPY config/features.json /opt/config/features.json
+# Copy the backend-only proxy and its shared reverse-proxy building blocks.
+# proxy-utils.mjs uses httpxy for the actual HTTP/WebSocket proxying.
+COPY scripts/backend-proxy.mjs /opt/agent-canvas/backend-proxy.mjs
 COPY scripts/proxy-utils.mjs /opt/agent-canvas/proxy-utils.mjs
-# static-server.mjs mounts the MARS web bridge, which pulls in these modules.
-COPY scripts/http-body.mjs /opt/agent-canvas/http-body.mjs
-COPY scripts/mars-web-bridge.mjs /opt/agent-canvas/mars-web-bridge.mjs
-COPY scripts/mars-tunnel-bridge.mjs /opt/agent-canvas/mars-tunnel-bridge.mjs
-COPY scripts/mars-api.mjs /opt/agent-canvas/mars-api.mjs
-COPY scripts/mars-credentials.mjs /opt/agent-canvas/mars-credentials.mjs
-COPY scripts/mars-secret-store.mjs /opt/agent-canvas/mars-secret-store.mjs
-COPY scripts/mars-lock-file.mjs /opt/agent-canvas/mars-lock-file.mjs
-COPY scripts/mars-oauth.mjs /opt/agent-canvas/mars-oauth.mjs
-COPY scripts/mars-session.mjs /opt/agent-canvas/mars-session.mjs
-COPY scripts/mars-guest-front.mjs /opt/agent-canvas/mars-guest-front.mjs
-COPY scripts/tunnel-client.mjs /opt/agent-canvas/tunnel-client.mjs
-COPY scripts/tunnel-registry.mjs /opt/agent-canvas/tunnel-registry.mjs
-COPY --from=frontend-build /build/node_modules/ws /opt/agent-canvas/node_modules/ws
+COPY scripts/bind-host.mjs /opt/agent-canvas/bind-host.mjs
 COPY --from=frontend-build /build/node_modules/httpxy /opt/agent-canvas/node_modules/httpxy
-COPY --from=frontend-build /build/node_modules/sirv /opt/agent-canvas/node_modules/sirv
-COPY --from=frontend-build /build/node_modules/@polka /opt/agent-canvas/node_modules/@polka
-COPY --from=frontend-build /build/node_modules/mrmime /opt/agent-canvas/node_modules/mrmime
-COPY --from=frontend-build /build/node_modules/totalist /opt/agent-canvas/node_modules/totalist
+
 # The agent-server reads public skills from the package the frontend bundles
-# (EXTENSIONS_PATH in entrypoint.sh) instead of cloning the extensions repo.
+# (EXTENSIONS_PATH in entrypoint-backend.sh) instead of cloning the
+# extensions repo. This is needed even without a locally-served UI: it is the
+# public skills catalog, not frontend application code.
 COPY --from=frontend-build /build/node_modules/@openhands/extensions /opt/agent-canvas/node_modules/@openhands/extensions
 
-# Copy the runtime-services-info builder (entrypoint.sh runs it as a CLI to
-# emit the agent's <RUNTIME_SERVICES> block; same builder the dev stack uses).
+# Copy the runtime-services-info builder (entrypoint-backend.sh runs it as a
+# CLI to emit the agent's <RUNTIME_SERVICES> block; same builder the dev stack
+# uses).
 COPY scripts/runtime-services-info.mjs /opt/agent-canvas/runtime-services-info.mjs
 
 # Persisted conversations created before the client_tools migration still
@@ -224,7 +213,7 @@ COPY tools/ /opt/agent-canvas/tools/
 COPY --from=config-gen /tmp/defaults.env /opt/agent-canvas/defaults.env
 
 # Copy the entrypoint
-COPY docker/entrypoint.sh /opt/agent-canvas/entrypoint.sh
+COPY docker/entrypoint-backend.sh /opt/agent-canvas/entrypoint.sh
 RUN chmod +x /opt/agent-canvas/entrypoint.sh
 
 # Pre-create persistence directories with correct ownership so the
@@ -247,8 +236,83 @@ USER openhands
 #   docker run -v ~/.openhands:/home/openhands/.openhands -v ~/projects:/projects ...
 VOLUME ["/home/openhands/.openhands", "/projects"]
 
-# The entrypoint starts all services and the ingress proxy.
-# Port 8000 is the unified entry point.
+# The entrypoint starts agent-server, automation, and the trimmed ingress
+# proxy. Port 8000 is the unified entry point (CORS must be configured via
+# OH_ALLOW_CORS_ORIGINS / AUTOMATION_CORS_ORIGINS so a separately-hosted
+# frontend origin may call it — see docs/SELF_HOSTING.md).
 EXPOSE 8000
 
 ENTRYPOINT ["tini", "--", "/opt/agent-canvas/entrypoint.sh"]
+
+# ── Stage 2b: Frontend image (static agent-canvas build) ───────────────────
+FROM node:24.22.1-slim AS frontend-final
+
+ARG OPENHANDS_BUILD_GIT_SHA=unknown
+ARG OPENHANDS_BUILD_GIT_REF=unknown
+ARG VITE_BASE_PATH="/canvas"
+ARG VITE_POSTHOG_API_KEY=""
+
+ARG AGENT_CANVAS_VERSION=dev
+LABEL org.opencontainers.image.title="agent-canvas-frontend"
+LABEL org.opencontainers.image.description="agent-canvas frontend: static Canvas build served by static-server.mjs"
+LABEL org.opencontainers.image.source="https://github.com/OpenHands/OpenHands"
+LABEL org.opencontainers.image.version="${AGENT_CANVAS_VERSION}"
+LABEL org.opencontainers.image.revision="${OPENHANDS_BUILD_GIT_SHA}"
+
+ENV AGENT_CANVAS_BUILD_GIT_SHA=${OPENHANDS_BUILD_GIT_SHA}
+ENV AGENT_CANVAS_BUILD_GIT_REF=${OPENHANDS_BUILD_GIT_REF}
+ENV AGENT_CANVAS_BASE_PATH=${VITE_BASE_PATH}
+ENV VITE_POSTHOG_API_KEY=${VITE_POSTHOG_API_KEY}
+
+# Copy the frontend build output.
+# react-router.config.ts unpacks build/client/ into build/ for non-Vercel builds.
+COPY --from=frontend-build /build/build /opt/agent-canvas/frontend
+
+# Copy the static-server and its production runtime deps. No backend proxy
+# routes are registered by entrypoint-frontend.sh — this image only ever
+# serves static files + SPA fallback; backends are registered at runtime via
+# Settings -> Add a backend in the UI itself.
+COPY scripts/static-server.mjs /opt/agent-canvas/static-server.mjs
+COPY scripts/bind-host.mjs /opt/agent-canvas/bind-host.mjs
+COPY scripts/feature-policy.mjs /opt/agent-canvas/feature-policy.mjs
+# feature-policy.mjs reads ../config/features.json relative to itself.
+COPY config/features.json /opt/config/features.json
+COPY scripts/proxy-utils.mjs /opt/agent-canvas/proxy-utils.mjs
+# static-server.mjs unconditionally imports the MARS web bridge module graph
+# at load time (even when MARS_WEB is unset), so every module below is a hard
+# startup dependency, not an optional extra (#18342).
+COPY scripts/http-body.mjs /opt/agent-canvas/http-body.mjs
+COPY scripts/mars-web-bridge.mjs /opt/agent-canvas/mars-web-bridge.mjs
+COPY scripts/mars-tunnel-bridge.mjs /opt/agent-canvas/mars-tunnel-bridge.mjs
+COPY scripts/mars-api.mjs /opt/agent-canvas/mars-api.mjs
+COPY scripts/mars-credentials.mjs /opt/agent-canvas/mars-credentials.mjs
+COPY scripts/mars-secret-store.mjs /opt/agent-canvas/mars-secret-store.mjs
+COPY scripts/mars-lock-file.mjs /opt/agent-canvas/mars-lock-file.mjs
+COPY scripts/mars-oauth.mjs /opt/agent-canvas/mars-oauth.mjs
+COPY scripts/mars-session.mjs /opt/agent-canvas/mars-session.mjs
+COPY scripts/mars-guest-front.mjs /opt/agent-canvas/mars-guest-front.mjs
+COPY scripts/tunnel-client.mjs /opt/agent-canvas/tunnel-client.mjs
+COPY scripts/tunnel-registry.mjs /opt/agent-canvas/tunnel-registry.mjs
+COPY --from=frontend-build /build/node_modules/ws /opt/agent-canvas/node_modules/ws
+COPY --from=frontend-build /build/node_modules/httpxy /opt/agent-canvas/node_modules/httpxy
+COPY --from=frontend-build /build/node_modules/sirv /opt/agent-canvas/node_modules/sirv
+COPY --from=frontend-build /build/node_modules/@polka /opt/agent-canvas/node_modules/@polka
+COPY --from=frontend-build /build/node_modules/mrmime /opt/agent-canvas/node_modules/mrmime
+COPY --from=frontend-build /build/node_modules/totalist /opt/agent-canvas/node_modules/totalist
+
+# Copy generated defaults.env (from config/defaults.json via config-gen stage)
+COPY --from=config-gen /tmp/defaults.env /opt/agent-canvas/defaults.env
+
+# Copy the entrypoint
+COPY docker/entrypoint-frontend.sh /opt/agent-canvas/entrypoint.sh
+RUN chmod +x /opt/agent-canvas/entrypoint.sh
+
+# Stateless: no persistence volume. Every backend a user adds through
+# Settings -> Add a backend owns and persists its own state.
+EXPOSE 3001
+
+# node:slim does not bundle tini (unlike the agent-server base backend-final
+# starts from). entrypoint-frontend.sh execs the static-server as its last
+# step, so it replaces the shell as PID 1 and receives signals directly —
+# there is no child process tree here for tini's zombie-reaping to matter.
+ENTRYPOINT ["/opt/agent-canvas/entrypoint.sh"]

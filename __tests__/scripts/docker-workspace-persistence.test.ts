@@ -34,9 +34,12 @@ describe("Docker workspace persistence", () => {
     ).toBe(true);
   });
 
-  it("pre-creates the baked working dir in the final image", () => {
-    const created = stages
-      .at(-1)
+  it("pre-creates the baked working dir in the backend image", () => {
+    // The working dir is where the agent reads/writes files, which only
+    // exists in backend-final (frontend-final is stateless and declares no
+    // VOLUME at all).
+    const backendStage = stages.find((stage) => / AS backend-final$/m.test(stage));
+    const created = backendStage
       ?.match(/^RUN mkdir -p ([^&]+)&&/m)?.[1]
       .trim()
       .split(/[\s\\]+/);
